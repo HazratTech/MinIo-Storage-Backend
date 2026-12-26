@@ -141,15 +141,6 @@
                                     <div class="flex items-center gap-2 group/key">
                                         <code
                                             class="bg-gray-100 px-2 py-1 rounded text-xs text-gray-600 font-mono truncate max-w-[150px]">{{ project.api_key }}</code>
-                                        <button @click="copyToClipboard(project.api_key)"
-                                            class="text-gray-400 hover:text-blue-600 opacity-0 group-hover/key:opacity-100 transition-opacity"
-                                            title="Copy API Key">
-                                            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                                    d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z">
-                                                </path>
-                                            </svg>
-                                        </button>
                                         <button @click="confirmRegenerate(project)"
                                             class="text-gray-400 hover:text-orange-600 opacity-0 group-hover/key:opacity-100 transition-opacity"
                                             title="Regenerate API Key">
@@ -258,15 +249,7 @@
                                 <span class="text-gray-500">API Key</span>
                                 <div class="flex items-center gap-2">
                                     <code
-                                        class="bg-gray-100 px-2 py-1 rounded text-xs text-gray-600 font-mono">{{ project.api_key.substring(0, 12) }}...</code>
-                                    <button @click="copyToClipboard(project.api_key)"
-                                        class="text-gray-400 hover:text-blue-600" title="Copy API Key">
-                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                                d="M8 16H6a2 2 0 01-2-2V6a2 2 0 012-2h8a2 2 0 012 2v2m-6 12h8a2 2 0 002-2v-8a2 2 0 00-2-2h-8a2 2 0 00-2 2v8a2 2 0 002 2z">
-                                            </path>
-                                        </svg>
-                                    </button>
+                                        class="bg-gray-100 px-2 py-1 rounded text-xs text-gray-600 font-mono">{{ project.api_key }}</code>
                                     <button @click="confirmRegenerate(project)"
                                         class="text-gray-400 hover:text-orange-600" title="Regenerate API Key">
                                         <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -430,6 +413,26 @@
             </div>
         </div>
 
+        <!-- One-time API Key Reveal Modal -->
+        <div v-if="showNewKeyModal"
+            class="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-50 p-4">
+            <div class="bg-white w-full max-w-lg rounded-2xl shadow-2xl p-6">
+                <h2 class="text-xl font-bold text-gray-900 mb-2">Save Your API Key</h2>
+                <p class="text-sm text-amber-700 bg-amber-50 border border-amber-200 rounded-lg p-3 mb-4">
+                    This key is shown <strong>only once</strong> for <strong>{{ newKeyProjectName }}</strong>. Store it securely now.
+                </p>
+                <div class="flex items-center gap-2 mb-6">
+                    <code class="flex-1 bg-gray-100 px-3 py-2 rounded-lg text-xs font-mono break-all">{{ revealedApiKey }}</code>
+                    <button @click="copyToClipboard(revealedApiKey)"
+                        class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg text-sm font-medium">Copy</button>
+                </div>
+                <div class="flex justify-end">
+                    <button @click="closeNewKeyModal"
+                        class="px-5 py-2 bg-gray-900 hover:bg-gray-800 text-white rounded-lg text-sm font-medium">Done</button>
+                </div>
+            </div>
+        </div>
+
         <!-- Regenerate API Key Modal -->
         <div v-if="showRegenerateModal"
             class="fixed inset-0 bg-black/50 backdrop-blur-sm flex items-center justify-center z-40 p-4"
@@ -496,8 +499,23 @@
                 const projectToView = ref(null);
                 const files = ref([]);
                 const loadingFiles = ref(false);
+                const showNewKeyModal = ref(false);
+                const revealedApiKey = ref('');
+                const newKeyProjectName = ref('');
 
                 const API_URL = '/admin/projects';
+
+                const openNewKeyModal = (projectName, key) => {
+                    newKeyProjectName.value = projectName;
+                    revealedApiKey.value = key;
+                    showNewKeyModal.value = true;
+                };
+
+                const closeNewKeyModal = () => {
+                    showNewKeyModal.value = false;
+                    revealedApiKey.value = '';
+                    newKeyProjectName.value = '';
+                };
 
                 const showToast = (message, type = 'success') => {
                     const id = Date.now();
@@ -510,8 +528,8 @@
                 const SESSION_DURATION = 24 * 60 * 60 * 1000; // 24 hours
 
                 const checkAuth = () => {
-                    const stored = localStorage.getItem('admin_secret');
-                    const storedTs = localStorage.getItem('admin_secret_ts');
+                    const stored = sessionStorage.getItem('admin_secret');
+                    const storedTs = sessionStorage.getItem('admin_secret_ts');
 
                     if (stored && storedTs) {
                         const now = Date.now();
@@ -524,22 +542,37 @@
                         isAuthenticated.value = true;
                         loadProjects();
                     } else {
-                        logout(); // Clear partial state if any
+                        logout();
                     }
                 };
 
-                const login = () => {
-                    if (secretInput.value) {
-                        localStorage.setItem('admin_secret', secretInput.value);
-                        localStorage.setItem('admin_secret_ts', Date.now().toString());
-                        adminSecret.value = secretInput.value;
+                const login = async () => {
+                    if (!secretInput.value) return;
+                    const candidate = secretInput.value;
+                    try {
+                        const res = await fetch(API_URL, {
+                            headers: { 'X-Admin-Secret': candidate }
+                        });
+                        if (!res.ok) {
+                            showToast('Invalid Admin Secret', 'error');
+                            return;
+                        }
+                        projects.value = await res.json();
+                        sessionStorage.setItem('admin_secret', candidate);
+                        sessionStorage.setItem('admin_secret_ts', Date.now().toString());
+                        adminSecret.value = candidate;
                         isAuthenticated.value = true;
-                        loadProjects();
+                    } catch (e) {
+                        showToast('Failed to verify secret', 'error');
                     }
                 };
 
                 const logout = () => {
+                    sessionStorage.removeItem('admin_secret');
+                    sessionStorage.removeItem('admin_secret_ts');
                     localStorage.removeItem('admin_secret');
+                    localStorage.removeItem('admin_secret_ts');
+                    adminSecret.value = '';
                     isAuthenticated.value = false;
                     secretInput.value = '';
                     projects.value = [];
@@ -582,10 +615,14 @@
                             throw new Error(err.detail || 'Failed to create');
                         }
 
+                        const created = await res.json();
                         showToast('Project created successfully');
                         newProjectName.value = '';
                         showCreateModal.value = false;
                         loadProjects();
+                        if (created.api_key) {
+                            openNewKeyModal(created.name, created.api_key);
+                        }
                     } catch (e) {
                         showToast(e.message, 'error');
                     }
@@ -652,14 +689,15 @@
                         }
 
                         const data = await res.json();
+                        const regenName = projectToRegenerate.value.name;
                         showToast('API key regenerated successfully');
                         showRegenerateModal.value = false;
                         projectToRegenerate.value = null;
                         loadProjects();
 
-                        // Auto-copy new key to clipboard
-                        await navigator.clipboard.writeText(data.new_api_key);
-                        showToast('New API key copied to clipboard');
+                        if (data.new_api_key) {
+                            openNewKeyModal(regenName, data.new_api_key);
+                        }
                     } catch (e) {
                         showToast(e.message, 'error');
                     }
@@ -772,6 +810,10 @@
                     projectToView,
                     files,
                     loadingFiles,
+                    showNewKeyModal,
+                    revealedApiKey,
+                    newKeyProjectName,
+                    closeNewKeyModal,
                     formatDate,
                     formatBytes
                 };

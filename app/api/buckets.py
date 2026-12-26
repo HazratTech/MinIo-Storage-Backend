@@ -1,107 +1,128 @@
 import asyncio
-
-from fastapi import APIRouter, Depends, HTTPException
-from app.core.database import get_db
-from app.models.project import Project, Bucket, BucketCreate, BucketRead
-from app.core.security import get_current_project
-from app.services.storage import storage_service
+import logging
+import re
 import uuid
 
+from fastapi import APIRouter, Depends, HTTPException
+from minio.error import S3Error
+from pymongo.errors import DuplicateKeyError
+
+from app.core.database import get_db
+from app.core.security import get_current_project, verify_admin
+from app.models.project import Bucket, BucketCreate, BucketRead, Project
+from app.services.storage import storage_service
+
+logger = logging.getLogger(__name__)
 router = APIRouter()
+
+_BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$")
+
+
+def _validate_bucket_name(name: str) -> str:
+    cleaned = name.strip()
+    if not _BUCKET_NAME_RE.match(cleaned.lower()):
+        raise HTTPException(
+            status_code=400,
+            detail="Invalid bucket name. Use 3-40 lowercase letters, numbers, or hyphens.",
+        )
+    return cleaned
+
 
 @router.post("/buckets", response_model=BucketRead)
 async def create_bucket(
-    bucket: BucketCreate, 
+    bucket: BucketCreate,
     project: Project = Depends(get_current_project),
-    db = Depends(get_db)
+    db=Depends(get_db),
 ):
-    # Check if bucket name exists for this project
-    existing = await db.buckets.find_one({"name": bucket.name, "project_id": str(project.id)})
+    validated_name = _validate_bucket_name(bucket.name)
+    existing = await db.buckets.find_one({"name": validated_name, "project_id": str(project.id)})
     if existing:
         raise HTTPException(status_code=400, detail="Bucket name already exists for this project")
 
-    # Generate physical name: project_id-bucket_name-uuid
-    physical_name = f"{str(project.id)}-{bucket.name.lower()}-{str(uuid.uuid4())[:8]}"
+    physical_name = f"{str(project.id)}-{validated_name.lower()}-{str(uuid.uuid4())[:8]}"
 
-    # Create Bucket in MinIO
     try:
-        if not storage_service.client.bucket_exists(bucket_name=physical_name):
-             storage_service.client.make_bucket(bucket_name=physical_name)
-             
-             # Set public-read policy for permanent access
-             import json
-             policy = {
-                 "Version": "2012-10-17",
-                 "Statement": [
-                     {
-                         "Effect": "Allow",
-                         "Principal": {"AWS": "*"},
-                         "Action": ["s3:GetObject"],
-                         "Resource": [f"arn:aws:s3:::{physical_name}/*"]
-                     }
-                 ]
-             }
-             storage_service.client.set_bucket_policy(bucket_name=physical_name, policy=json.dumps(policy))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to create bucket in storage: {str(e)}")
+        await asyncio.to_thread(
+            storage_service.ensure_bucket_provisioned,
+            physical_name,
+            bucket.is_public,
+        )
+    except Exception:
+        logger.exception("Failed to create bucket %s in storage", physical_name)
+        raise HTTPException(status_code=500, detail="Failed to create bucket in storage")
 
-    # Save to DB
     new_bucket = Bucket(
-        name=bucket.name,
+        name=validated_name,
         physical_name=physical_name,
-        project_id=str(project.id)
+        project_id=str(project.id),
+        is_public=bucket.is_public,
     )
-    
-    result = await db.buckets.insert_one(new_bucket.model_dump(by_alias=True, exclude={"id"}))
+
+    try:
+        result = await db.buckets.insert_one(new_bucket.model_dump(by_alias=True, exclude={"id"}))
+    except DuplicateKeyError:
+        try:
+            await asyncio.to_thread(storage_service.client.remove_bucket, physical_name)
+        except Exception:
+            logger.warning("Failed to remove duplicate bucket %s", physical_name)
+        raise HTTPException(status_code=400, detail="Bucket name already exists for this project")
+
     created_bucket = await db.buckets.find_one({"_id": result.inserted_id})
-    
     return created_bucket
+
 
 @router.get("/buckets", response_model=list[BucketRead])
 async def list_buckets(
     project: Project = Depends(get_current_project),
-    db = Depends(get_db)
+    db=Depends(get_db),
 ):
-    buckets = await db.buckets.find({"project_id": str(project.id)}).to_list(1000)
-    return buckets
+    return [doc async for doc in db.buckets.find({"project_id": str(project.id)})]
+
 
 @router.delete("/buckets/{name}")
 async def delete_bucket(
     name: str,
     project: Project = Depends(get_current_project),
-    db = Depends(get_db)
+    db=Depends(get_db),
 ):
-    # Find bucket
     bucket_data = await db.buckets.find_one({"name": name, "project_id": str(project.id)})
     if not bucket_data:
         raise HTTPException(status_code=404, detail="Bucket not found")
-    
+
     db_bucket = Bucket(**bucket_data)
 
-    # Try to remove from MinIO (will fail if not empty)
     try:
-        storage_service.client.remove_bucket(bucket_name=db_bucket.physical_name)
-    except Exception as e:
-        # Check if error is "BucketNotEmpty"
-        if "BucketNotEmpty" in str(e):
-             raise HTTPException(status_code=400, detail="Bucket is not empty. Please delete all files first.")
-        raise HTTPException(status_code=500, detail=f"Failed to delete bucket in storage: {str(e)}")
+        await asyncio.to_thread(storage_service.client.remove_bucket, bucket_name=db_bucket.physical_name)
+    except S3Error as exc:
+        if exc.code == "BucketNotEmpty":
+            raise HTTPException(status_code=400, detail="Bucket is not empty. Please delete all files first.")
+        if exc.code != "NoSuchBucket":
+            logger.exception("Failed to delete bucket %s: %s", db_bucket.physical_name, exc.code)
+            raise HTTPException(status_code=500, detail="Failed to delete bucket in storage")
+    except Exception:
+        logger.exception("Failed to delete bucket %s", db_bucket.physical_name)
+        raise HTTPException(status_code=500, detail="Failed to delete bucket in storage")
 
-    # Remove from DB
     await db.buckets.delete_one({"_id": bucket_data["_id"]})
     return {"status": "deleted", "name": name}
 
-@router.delete("/bucket_delete_root/{name}")
-async def delete_a_bucket(
-        name: str
-):
-    try:
-        storage_service.client.remove_bucket(bucket_name=name)
-    except Exception as e:
-        if "BucketNotEmpty" in str(e):
-            print(f"Bucket is not empty. Please delete all files first.")
-    return {"status": "deleted", "name": name}
 
+@router.delete("/bucket_delete_root/{name}", dependencies=[Depends(verify_admin)])
+async def delete_a_bucket(name: str):
+    """Admin-only legacy root bucket delete endpoint."""
+    try:
+        await asyncio.to_thread(storage_service.client.remove_bucket, bucket_name=name)
+    except S3Error as exc:
+        if exc.code == "BucketNotEmpty":
+            raise HTTPException(status_code=400, detail="Bucket is not empty. Please delete all files first.")
+        if exc.code == "NoSuchBucket":
+            raise HTTPException(status_code=404, detail="Bucket not found")
+        logger.exception("Admin delete_a_bucket failed for %s: %s", name, exc.code)
+        raise HTTPException(status_code=500, detail="Failed to delete bucket in storage")
+    except Exception:
+        logger.exception("Admin delete_a_bucket failed for %s", name)
+        raise HTTPException(status_code=500, detail="Failed to delete bucket in storage")
+    return {"status": "deleted", "name": name}
 
 
 @router.put("/buckets/{name}", response_model=BucketRead)
@@ -109,24 +130,22 @@ async def update_bucket(
     name: str,
     bucket_update: BucketCreate,
     project: Project = Depends(get_current_project),
-    db = Depends(get_db)
+    db=Depends(get_db),
 ):
-    # Find bucket
     bucket_data = await db.buckets.find_one({"name": name, "project_id": str(project.id)})
     if not bucket_data:
         raise HTTPException(status_code=404, detail="Bucket not found")
 
-    # Check if new name exists
-    if bucket_update.name != name:
-        existing = await db.buckets.find_one({"name": bucket_update.name, "project_id": str(project.id)})
+    new_name = _validate_bucket_name(bucket_update.name)
+    if new_name != name:
+        existing = await db.buckets.find_one({"name": new_name, "project_id": str(project.id)})
         if existing:
             raise HTTPException(status_code=400, detail="Bucket name already exists")
 
-    # Update logical name only
     await db.buckets.update_one(
         {"_id": bucket_data["_id"]},
-        {"$set": {"name": bucket_update.name}}
+        {"$set": {"name": new_name}},
     )
-    
+
     updated_bucket = await db.buckets.find_one({"_id": bucket_data["_id"]})
     return updated_bucket

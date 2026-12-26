@@ -12,10 +12,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Install system dependencies
-# gcc and python3-dev might be needed for some python packages
+# gcc may be needed for some python packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
     gcc \
-    libpq-dev \
     ffmpeg \
     && rm -rf /var/lib/apt/lists/*
 
@@ -33,8 +32,8 @@ RUN adduser --disabled-password --gecos '' appuser && \
 # Switch to non-root user
 USER appuser
 
-# Expose port
-EXPOSE 7000
+# Expose port (matches deploy.yml -p 7000:8000)
+EXPOSE 8000
 
 # Run the application
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7000"]
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
