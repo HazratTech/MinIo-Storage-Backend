@@ -54,8 +54,11 @@ class StorageService:
         bucket_name: str,
         object_name: str,
         content_type: str,
+        content_disposition: Optional[str] = None,
     ) -> str:
         headers = {"Content-Type": content_type or "application/octet-stream"}
+        if content_disposition:
+            headers["Content-Disposition"] = content_disposition
         return self.client._create_multipart_upload(
             bucket_name=bucket_name,
             object_name=object_name,

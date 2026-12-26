@@ -43,6 +43,17 @@ MAX_MULTIPART_PARTS = 10000            # S3 maximum parts per upload
 
 _BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$")
 _FOLDER_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_UNSAFE_FILENAME_CHARS_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def _sanitize_filename(filename: str) -> str:
+    if not filename:
+        raise HTTPException(status_code=400, detail="filename is required")
+    base = os.path.basename(filename.replace("\\", "/")).strip()
+    cleaned = _UNSAFE_FILENAME_CHARS_RE.sub("", base).strip(".")
+    if not cleaned:
+        raise HTTPException(status_code=400, detail="Invalid filename")
+    return cleaned
 
 
 def _validate_bucket_name(bucket_name: str) -> str:
@@ -83,7 +94,18 @@ def _validate_object_key(object_key: str) -> str:
     return object_key
 
 
-def _build_object_key(filename: str, folder: Optional[str] = None) -> str:
+def _build_object_key(
+    filename: str,
+    folder: Optional[str] = None,
+    preserve_filename: bool = False,
+) -> str:
+    clean_folder = _sanitize_folder(folder)
+    if preserve_filename:
+        safe_filename = _sanitize_filename(filename)
+        if clean_folder:
+            return f"{clean_folder}/{safe_filename}"
+        return safe_filename
+
     now = datetime.now(timezone.utc)
     year = now.strftime("%Y")
     month = now.strftime("%m")
@@ -93,7 +115,6 @@ def _build_object_key(filename: str, folder: Optional[str] = None) -> str:
         ext = ""
     file_uuid = str(uuid.uuid4())
     object_key = f"uploads/{year}/{month}/{file_uuid}{ext}"
-    clean_folder = _sanitize_folder(folder)
     if clean_folder:
         object_key = f"{clean_folder}/{object_key}"
     return object_key
@@ -232,7 +253,11 @@ async def init_upload(
     bucket_data = await get_or_create_bucket(db, str(project.id), request.bucket)
     db_bucket = Bucket(**bucket_data)
 
-    object_key = _build_object_key(request.filename, request.folder)
+    object_key = _build_object_key(
+        request.filename,
+        request.folder,
+        preserve_filename=request.preserve_filename,
+    )
 
     try:
         upload_url = await asyncio.to_thread(
@@ -327,7 +352,15 @@ async def init_multipart_upload(
     bucket_data = await get_or_create_bucket(db, str(project.id), request.bucket)
     db_bucket = Bucket(**bucket_data)
 
-    object_key = _build_object_key(request.filename, request.folder)
+    object_key = _build_object_key(
+        request.filename,
+        request.folder,
+        preserve_filename=request.preserve_filename,
+    )
+    content_disposition = None
+    if request.preserve_filename:
+        safe_filename = _sanitize_filename(request.filename)
+        content_disposition = f'attachment; filename="{safe_filename}"'
     expires_in = 3600
 
     try:
@@ -336,6 +369,7 @@ async def init_multipart_upload(
             bucket_name=db_bucket.physical_name,
             object_name=object_key,
             content_type=request.file_type,
+            content_disposition=content_disposition,
         )
         parts = [
             MultipartPartUrl(

@@ -7,6 +7,7 @@ class UploadInitRequest(BaseModel):
     file_size: int
     folder: Optional[str] = None
     bucket: str
+    preserve_filename: bool = False
 
 class UploadInitResponse(BaseModel):
     upload_url: str
@@ -34,6 +35,7 @@ class MultipartUploadInitRequest(BaseModel):
     bucket: str
     folder: Optional[str] = None
     part_size: int = 16777216  # 16 MB default (clamped to 5 MB - 64 MB)
+    preserve_filename: bool = False
 
 class MultipartPartUrl(BaseModel):
     part_number: int
