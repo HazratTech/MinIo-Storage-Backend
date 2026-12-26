@@ -47,7 +47,7 @@ jobs:
               --network custom_bridge \
               --ip 172.25.0.7 \
               --env-file /home/envs/minio-backend.env \
-              -p 7000:8000 \
+              -p 7000:7000 \
               --restart unless-stopped \
               ${{ secrets.DOCKERHUB_USERNAME }}/minio-backend:latest
 
